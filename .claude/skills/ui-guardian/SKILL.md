@@ -83,3 +83,6 @@ Los estados `PENDIENTE`/`APROBADO`/`RECHAZADO` se muestran como badges con clase
 - [ ] ¿Se agregó un modal? Usa `abrirModal`/`cerrarModal` sobre markup estático.
 - [ ] ¿Se agregó selección masiva? Se reutilizó o extrajo en vez de copiar por 4ª vez.
 - [ ] ¿Se agregaron badges de estado? Reutilizan las clases CSS existentes, no un esquema nuevo.
+
+## Regla: después de una acción la pantalla NO salta al inicio (2026-12-04)
+Tras marcar/aprobar/rechazar/guardar, recargar la lista con `recargarSinSalto(loadX)` (conserva el scroll de la página, de `.content` y de los cuadros) y sin reemplazar la tabla visible por «Cargando…» (`_sinParpadeo`). Navegar a otro panel sí empieza arriba.
