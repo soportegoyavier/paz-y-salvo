@@ -20,6 +20,26 @@ function claveOrdenApellido(nombreCompleto) {
   return [...t.slice(i), ...t.slice(0, i)].join(' ');
 }
 
+/* Nombre de una PERSONA en mayúsculas y minúsculas (regla del 2026-12-02): igual que titulo_nombre() de Proyectarte Documentos.
+   De, del, la, las, los, y, van, von, da, di en minúscula (salvo la primera palabra); numerales romanos II-IX en mayúscula; lo ya mezclado se respeta.
+   Solo para MOSTRAR: la base sigue en MAYÚSCULAS y nunca se compara con este texto (para buscar se usa normalizarBusqueda). */
+const _TIT_PEQ_NOMBRE = new Set(['de', 'del', 'la', 'las', 'los', 'y', 'van', 'von', 'da', 'di']);
+const _TIT_ROMANOS_NOMBRE = new Set(['ii', 'iii', 'iv', 'vi', 'vii', 'viii', 'ix']);
+function _tituloPalabraNombre(w, primera) {
+  if (/[-'’]/.test(w)) return w.split(/([-'’])/).map(p => /^[-'’]$/.test(p) ? p : _tituloPalabraNombre(p, true)).join('');
+  const b = w.toLowerCase();
+  if (_TIT_ROMANOS_NOMBRE.has(b) && (w === w.toUpperCase() || w === b)) return w.toUpperCase();
+  if (w !== w.toUpperCase() && w !== b) return w;
+  return !primera && _TIT_PEQ_NOMBRE.has(b) ? b : b.charAt(0).toUpperCase() + b.slice(1);
+}
+function tituloNombre(t) {
+  let primera = true;
+  return String(t ?? '').split(/\s+/).filter(Boolean).join(' ')
+    .replace(/[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+(?:['’-][A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+)*/g, w => { const r = _tituloPalabraNombre(w, primera); primera = false; return r; });
+}
+// Cómo se ve el nombre de un colaborador: «Montaña Monoga Ana Maria» (apellidos primero, mayúsculas y minúsculas).
+function nombreVisible(nombreCompleto) { return tituloNombre(claveOrdenApellido(nombreCompleto)); }
+
 // Orden alfabético por apellidos y luego nombres (español: ignora tildes y mayúsculas; la ñ va después de la n)
 function ordenarPorNombre(lista) {
   const conClave = (lista || []).map(c => ({ c, k: claveOrdenApellido(c.nombre) }));
@@ -702,7 +722,7 @@ function iniciarApp() {
   document.getElementById("screen-login").classList.remove("active");
   document.getElementById("screen-app").classList.add("active");
 
-  document.getElementById("header-username").textContent = STATE.nombreCompleto || STATE.username;
+  document.getElementById("header-username").textContent = STATE.nombreCompleto ? tituloNombre(STATE.nombreCompleto) : STATE.username;
   const badge = document.getElementById("header-role-badge");
   const rv = rolVista();
   if (rv === "ADMIN_COMBINED") {
@@ -867,7 +887,7 @@ async function loadMiEstado() {
     <div class="collab-status-card">
       <div style="display:flex; align-items:flex-start; justify-content:space-between; flex-wrap:wrap; gap:1rem">
         <div>
-          <div class="collab-name">${esc(colaborador.nombre)}</div>
+          <div class="collab-name">${esc(nombreVisible(colaborador.nombre))}</div>
           <div class="collab-cedula">CC ${esc(colaborador.cedula)}</div>
         </div>
         <span class="badge ${pazYSalvoCompleto ? "badge-completo" : "badge-pendiente"}">
@@ -1153,7 +1173,7 @@ function renderAreaTable() {
           <tr class="${STATE.adminSelectedIds.has(c.id) ? "row-selected" : ""}">
             <td data-label=""><input type="checkbox" class="cb-custom" ${STATE.adminSelectedIds.has(c.id) ? "checked" : ""}
               onchange="toggleAdminSelect('${c.id}', this.checked)"></td>
-            <td data-label="Nombre">${esc(claveOrdenApellido(c.nombre))}</td>
+            <td data-label="Nombre">${esc(nombreVisible(c.nombre))}</td>
             <td data-label="Cédula"><span style="font-family:var(--font-mono); font-size:0.82rem">${esc(c.cedula)}</span></td>
             <td data-label="Estado"><span class="badge badge-${c.estado.toLowerCase()}">${c.estado}</span></td>
             <td data-label="Aprobado" style="color:var(--text2); font-size:0.82rem">${esc(c.aprobadoPor || "—")}</td>
@@ -1226,7 +1246,7 @@ async function abrirGestionar(colabId) {
 
   const content = document.getElementById("modal-gestionar-content");
   content.innerHTML = `
-    <div class="modal-info-row"><span class="modal-info-label">Nombre</span><span class="modal-info-value">${esc(claveOrdenApellido(c.nombre))}</span></div>
+    <div class="modal-info-row"><span class="modal-info-label">Nombre</span><span class="modal-info-value">${esc(nombreVisible(c.nombre))}</span></div>
     <div class="modal-info-row"><span class="modal-info-label">Cédula</span><span class="modal-info-value" style="font-family:var(--font-mono)">${esc(c.cedula)}</span></div>
     <div class="modal-info-row"><span class="modal-info-label">Estado en tu área</span><span><span class="badge badge-${c.estado.toLowerCase()}">${c.estado}</span></span></div>
     ${c.observaciones ? `<div class="modal-info-row"><span class="modal-info-label">Observaciones</span><span style="color:var(--red); font-size:0.85rem">${esc(c.observaciones)}</span></div>` : ""}
@@ -1376,7 +1396,7 @@ function renderSAColaboradoresTable() {
           <tr class="${STATE.saSelectedIds.has(c.id) ? "row-selected" : ""}">
             <td data-label=""><input type="checkbox" class="cb-custom" ${STATE.saSelectedIds.has(c.id) ? "checked" : ""}
               onchange="toggleSASelect('${c.id}', this.checked)"></td>
-            <td data-label="Nombre">${esc(claveOrdenApellido(c.nombre))}</td>
+            <td data-label="Nombre">${esc(nombreVisible(c.nombre))}</td>
             <td data-label="Cédula"><span style="font-family:var(--font-mono); font-size:0.82rem">${esc(c.cedula)}</span></td>
             <td data-label="Tipo" style="font-size:0.8rem; color:${tipoColor}">${tipoLabel}</td>
             <td data-label="Estado"><span class="badge badge-${c.estadoGeneral === "COMPLETO" ? "aprobado" : "pendiente"}">${c.estadoGeneral}</span></td>
@@ -2661,7 +2681,7 @@ function renderVGTable() {
                   onchange="toggleVGSelect('${c.id}', this.checked)">` : ""}
               </td>
               <td class="col-nombre">
-                <div class="global-nombre">${esc(claveOrdenApellido(c.nombre))}</div>
+                <div class="global-nombre">${esc(nombreVisible(c.nombre))}</div>
                 <div class="global-cedula">${esc(c.cedula)}</div>
                 <div class="global-acciones">
                   ${done
@@ -2756,7 +2776,7 @@ async function descargarSeleccionadosVG() {
 
   for (let i = 0; i < paraDescargar.length; i++) {
     const c = paraDescargar[i];
-    _bulkDlActualizar(i, paraDescargar.length, `(${i+1}/${paraDescargar.length}) ${c.nombre}`, log);
+    _bulkDlActualizar(i, paraDescargar.length, `(${i+1}/${paraDescargar.length}) ${nombreVisible(c.nombre)}`, log);
     try {
       let data = STATE._pdfCache[c.id];
       // Invalidar caché si el PDF quedó vacío
@@ -2797,7 +2817,7 @@ function _bulkDlActualizar(done, total, status, log) {
   if (logEl) {
     logEl.innerHTML = log.map(e =>
       `<div style="font-size:0.77rem;padding:2px 0;color:${e.ok ? "var(--green)" : "var(--red)"}">
-        ${e.ok ? "✓" : "✗"} ${e.nombre}${e.error ? " — " + e.error : ""}
+        ${e.ok ? "✓" : "✗"} ${esc(nombreVisible(e.nombre))}${e.error ? " — " + e.error : ""}
       </div>`
     ).join("");
     logEl.scrollTop = logEl.scrollHeight;
@@ -2835,7 +2855,7 @@ async function abrirModalRecordatorio({ colaboradorId, cedula, esCedula, nombre 
   };
 
   document.getElementById("modal-rec-title").textContent =
-    "📧 Recordatorio — " + (r.colaboradorNombre || nombre || "");
+    "📧 Recordatorio — " + nombreVisible(r.colaboradorNombre || nombre || "");
 
   const lista = document.getElementById("modal-rec-lista");
   lista.innerHTML = r.pendientes.map(p => `
@@ -2898,7 +2918,7 @@ async function enviarRecordatorioDesdeModal() {
 async function forzarPazSalvo(colaboradorId, nombre) {
   const password = await confirmConPassword(
     "⚡ Forzar Paz y Salvo",
-    `Esto aprobará <strong>solo las áreas que le aplican</strong> a <strong>${esc(nombre)}</strong>, cada una a nombre de su responsable asignado (las aprobaciones ya hechas se conservan).<br><br>Esta acción queda registrada en los logs.`,
+    `Esto aprobará <strong>solo las áreas que le aplican</strong> a <strong>${esc(nombreVisible(nombre))}</strong>, cada una a nombre de su responsable asignado (las aprobaciones ya hechas se conservan).<br><br>Esta acción queda registrada en los logs.`,
     "Sí, forzar"
   );
   if (!password) return;
@@ -2913,7 +2933,7 @@ async function forzarPazSalvo(colaboradorId, nombre) {
 async function resetearAprobaciones(colaboradorId, nombre) {
   const password = await confirmConPassword(
     "🗑️ Resetear aprobaciones",
-    `Esto eliminará <strong>todas las aprobaciones</strong> de <strong>${esc(nombre)}</strong>, dejándolo en estado PENDIENTE en todas sus áreas.<br><br>Esta acción no se puede deshacer.`,
+    `Esto eliminará <strong>todas las aprobaciones</strong> de <strong>${esc(nombreVisible(nombre))}</strong>, dejándolo en estado PENDIENTE en todas sus áreas.<br><br>Esta acción no se puede deshacer.`,
     "Sí, resetear"
   );
   if (!password) return;
