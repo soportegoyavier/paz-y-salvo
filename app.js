@@ -40,6 +40,25 @@ function tituloNombre(t) {
 // Cómo se ve el nombre de un colaborador: «Montaña Monoga Ana Maria» (apellidos primero, mayúsculas y minúsculas).
 function nombreVisible(nombreCompleto) { return tituloNombre(claveOrdenApellido(nombreCompleto)); }
 
+// REGLA: después de una acción (marcar, aprobar, rechazar, resetear, guardar…) la pantalla NO vuelve al inicio de la lista.
+// Se recuerda dónde estaba el scroll (de la página, del panel y de los cuadros con scroll) y se devuelve ahí cuando la lista termina de pintarse.
+// Los loaders no borran la tabla que ya se ve mientras recargan (ver `_sinParpadeo`), para que el alto no se encoja. Navegar a otro panel NO usa esto (ahí sí empieza arriba).
+async function recargarSinSalto(cargar) {
+  const sitios = [document.querySelector(".content"), ...document.querySelectorAll(".modal-box, .table-wrap, .area-table-wrap")].filter(Boolean);
+  const guardado = sitios.map(e => [e, e.scrollTop, e.scrollLeft]), x = window.scrollX, y = window.scrollY;
+  try { return await cargar(); }
+  finally {
+    const volver = () => { guardado.forEach(([e, t, l]) => { if (e.isConnected) { e.scrollTop = t; e.scrollLeft = l; } }); window.scrollTo(x, y); };
+    volver(); requestAnimationFrame(volver); setTimeout(volver, 120);
+  }
+}
+// Mientras recarga, deja lo que ya se ve (con una marca de «actualizando») en vez de reemplazarlo por «Cargando…»: así la página no se acorta ni salta arriba.
+function _sinParpadeo(contenedor, htmlCargando) {
+  if (contenedor.querySelector("table, .global-nombre, .collab-status-card")) contenedor.style.opacity = "0.6";
+  else contenedor.innerHTML = htmlCargando;
+}
+function _listoParpadeo(contenedor) { contenedor.style.opacity = ""; }
+
 // Orden alfabético por apellidos y luego nombres (español: ignora tildes y mayúsculas; la ñ va después de la n)
 function ordenarPorNombre(lista) {
   const conClave = (lista || []).map(c => ({ c, k: claveOrdenApellido(c.nombre) }));
@@ -960,7 +979,7 @@ async function vincularCedulaAdmin() {
   }
 
   STATE.cedulaPropia = cedula;
-  loadMiEstado();
+  recargarSinSalto(loadMiEstado);
 }
 
 // ═══════════════════════════════════════════════════════
@@ -1079,9 +1098,10 @@ async function enviarSolicitudTH() {
 // ═══════════════════════════════════════════════════════
 async function loadAreaColaboradores() {
   const container = document.getElementById("area-table-container");
-  container.innerHTML = '<div class="table-loading">Cargando...</div>';
+  _sinParpadeo(container, '<div class="table-loading">Cargando...</div>');
 
   const r = await api("get_colaboradores_area");
+  _listoParpadeo(container);
   if (!r.ok) { container.innerHTML = `<div class="table-empty">${r.error}</div>`; return; }
 
   // Cache all areas
@@ -1224,7 +1244,7 @@ async function aprobarMasivo() {
     toast(r.mensaje, "success");
     STATE.adminSelectedIds = new Set();
     updateAdminBulkBar();
-    loadAreaColaboradores();
+    recargarSinSalto(loadAreaColaboradores);
   } else {
     toast(r.error, "error");
   }
@@ -1293,7 +1313,7 @@ async function ejecutarAprobar() {
   const ok = await confirm("Confirmar aprobación", "¿Confirmas aprobar el paz y salvo de este colaborador en tu área?", "Aprobar");
   if (!ok) return;
   const r = await api("aprobar", { colaboradorId: STATE.gestionarColabId, areaId: STATE.currentAreaId });
-  if (r.ok) { toast(r.mensaje, "success"); cerrarModal("modal-gestionar"); loadAreaColaboradores(); }
+  if (r.ok) { toast(r.mensaje, "success"); cerrarModal("modal-gestionar"); recargarSinSalto(loadAreaColaboradores); }
   else toast(r.error, "error");
 }
 
@@ -1305,7 +1325,7 @@ async function ejecutarRechazar() {
   const ok = await confirm("Confirmar rechazo", "¿Confirmas rechazar el paz y salvo de este colaborador?", "Rechazar", true);
   if (!ok) return;
   const r = await api("rechazar", { colaboradorId: STATE.gestionarColabId, observaciones: obs, areaId: STATE.currentAreaId });
-  if (r.ok) { toast(r.mensaje, "success"); cerrarModal("modal-gestionar"); loadAreaColaboradores(); }
+  if (r.ok) { toast(r.mensaje, "success"); cerrarModal("modal-gestionar"); recargarSinSalto(loadAreaColaboradores); }
   else toast(r.error, "error");
 }
 
@@ -1350,8 +1370,9 @@ async function cambiarPasswordAdmin() {
 // ═══════════════════════════════════════════════════════
 async function loadSAColaboradores() {
   const container = document.getElementById("sa-collab-table-container");
-  container.innerHTML = '<div class="table-loading">Cargando...</div>';
+  _sinParpadeo(container, '<div class="table-loading">Cargando...</div>');
   const r = await api("get_all_colaboradores");
+  _listoParpadeo(container);
   if (!r.ok) { container.innerHTML = `<div class="table-empty">${r.error}</div>`; return; }
 
   STATE.saColaboradores = ordenarPorNombre(r.colaboradores);
@@ -1458,7 +1479,7 @@ async function togglePazSalvoMasivo(valor) {
     toast(r.mensaje, "success");
     STATE.saSelectedIds = new Set();
     updateSABulkBar();
-    loadSAColaboradores();
+    recargarSinSalto(loadSAColaboradores);
   } else toast(r.error, "error");
 }
 
@@ -1615,7 +1636,7 @@ async function guardarColaborador() {
     else if (rUser.authCreado === false) toast(`Usuario creado pero sin cuenta de acceso: ${rUser.authError || 'error en Auth'}. Usa "Reset password" en Usuarios para activarla.`, "error");
     else toast(`${nombre} creado — iniciará sesión con ${email} ✓`, "success");
     cerrarModal("modal-colaborador");
-    loadSAColaboradores();
+    recargarSinSalto(loadSAColaboradores);
     return;
   }
 
@@ -1623,7 +1644,7 @@ async function guardarColaborador() {
   if (!ok) return;
   const activo = document.getElementById("colab-activo").value === "true";
   const r = await api("editar_colaborador", { id, nombre, cedula, activo, tipoColaborador, nivelEducativo, areasRequeridas });
-  if (r.ok) { toast(r.mensaje, "success"); cerrarModal("modal-colaborador"); loadSAColaboradores(); }
+  if (r.ok) { toast(r.mensaje, "success"); cerrarModal("modal-colaborador"); recargarSinSalto(loadSAColaboradores); }
   else toast(r.error, "error");
 }
 
@@ -1631,11 +1652,11 @@ async function togglePazSalvo(id, valor) {
   const ok = await confirm("Confirmar",
     `¿${valor ? "Activar" : "Desactivar"} el requerimiento de paz y salvo?${valor ? " Se notificará a los administradores." : ""}`,
     "Confirmar");
-  if (!ok) { loadSAColaboradores(); return; }
+  if (!ok) { recargarSinSalto(loadSAColaboradores); return; }
   const r = await api("toggle_paz_salvo", { id, valor });
   if (r.ok) toast(r.mensaje, "success");
   else toast(r.error, "error");
-  loadSAColaboradores();
+  recargarSinSalto(loadSAColaboradores);
 }
 
 // ═══════════════════════════════════════════════════════
@@ -1869,7 +1890,7 @@ async function ejecutarCargaMasiva() {
         Errores: <ul>${r.errores.map(e => `<li>${e}</li>`).join("")}</ul></div>` : ""}
     `;
     toast(r.mensaje, r.errores.length ? "info" : "success");
-    loadSAColaboradores();
+    recargarSinSalto(loadSAColaboradores);
   } else {
     resultDiv.className = "upload-result error";
     resultDiv.innerHTML = `<strong>❌ ${r.error}</strong>`;
@@ -1997,7 +2018,7 @@ async function guardarUsuario() {
     const ok = await confirm("Crear usuario", `¿Crear el usuario "${username}" con rol ${rol}?`, "Crear");
     if (!ok) return;
     const r = await api("crear_usuario", { username, password, rol, areaId, email, cedula });
-    if (r.ok) { toast(r.mensaje, "success"); cerrarModal("modal-usuario"); loadSAUsuarios(); }
+    if (r.ok) { toast(r.mensaje, "success"); cerrarModal("modal-usuario"); recargarSinSalto(loadSAUsuarios); }
     else toast(r.error, "error");
   } else {
     const activo = document.getElementById("user-activo").value === "true";
@@ -2009,7 +2030,7 @@ async function guardarUsuario() {
     if (password && password.length >= 6) data.nuevaPassword = password;
     else if (password && password.length > 0) { toast("La contraseña debe tener al menos 6 caracteres", "error"); return; }
     const r = await api("editar_usuario", data);
-    if (r.ok) { toast(r.mensaje, "success"); cerrarModal("modal-usuario"); loadSAUsuarios(); }
+    if (r.ok) { toast(r.mensaje, "success"); cerrarModal("modal-usuario"); recargarSinSalto(loadSAUsuarios); }
     else toast(r.error, "error");
   }
   document.getElementById("user-username").disabled = false;
@@ -2024,7 +2045,7 @@ async function resetearPasswordUsuario(id, username) {
   const r = await api("resetear_password", { id, nuevaPassword });
   if (r.ok) toast(r.mensaje, "success");
   else toast(r.error, "error");
-  loadSAUsuarios();
+  recargarSinSalto(loadSAUsuarios);
 }
 
 // ═══════════════════════════════════════════════════════
@@ -2394,9 +2415,9 @@ async function toggleProceso(valor) {
       : "¿Desactivar el proceso? Los usuarios no podrán ingresar hasta que se reactive.",
     valor ? "Activar" : "Desactivar", !valor
   );
-  if (!ok) { loadSAConfig(); return; }
+  if (!ok) { recargarSinSalto(loadSAConfig); return; }
   const r = await api("set_proceso_activo", { valor });
-  if (r.ok) { toast(r.mensaje, "success"); loadSAConfig(); }
+  if (r.ok) { toast(r.mensaje, "success"); recargarSinSalto(loadSAConfig); }
   else toast(r.error, "error");
 }
 
@@ -2572,8 +2593,9 @@ async function cambiarPasswordSA() {
 // ═══════════════════════════════════════════════════════
 async function loadSAGlobal() {
   const container = document.getElementById("sa-global-content");
-  container.innerHTML = '<div class="loading-state"><div class="loading-spinner"></div> Cargando...</div>';
+  _sinParpadeo(container, '<div class="loading-state"><div class="loading-spinner"></div> Cargando...</div>');
   const r = await api("get_vista_global");
+  _listoParpadeo(container);
   if (!r.ok) { container.innerHTML = `<div class="empty-state"><h3>${r.error}</h3></div>`; return; }
 
   r.colaboradores  = ordenarPorNombre(r.colaboradores);
@@ -2605,7 +2627,7 @@ async function loadSAGlobal() {
         <option value="DOCENTE">Académica (${nDoc})</option>
         <option value="SERVICIOS">Operativa (${nServ})</option>
       </select>
-      <button class="btn btn-ghost btn-sm" onclick="loadSAGlobal()" style="margin-left:auto">↻</button>
+      <button class="btn btn-ghost btn-sm" onclick="recargarSinSalto(loadSAGlobal)" style="margin-left:auto">↻</button>
     </div>
 
     <div id="vg-table-wrap"></div>
@@ -2927,7 +2949,7 @@ async function forzarPazSalvo(colaboradorId, nombre) {
   if (!r.ok) { toast(r.error, "error"); return; }
 
   toast(r.mensaje, "success");
-  loadSAGlobal();
+  recargarSinSalto(loadSAGlobal);
 }
 
 async function resetearAprobaciones(colaboradorId, nombre) {
@@ -2942,7 +2964,7 @@ async function resetearAprobaciones(colaboradorId, nombre) {
   if (!r.ok) { toast(r.error, "error"); return; }
 
   toast(r.mensaje, "success");
-  loadSAGlobal();
+  recargarSinSalto(loadSAGlobal);
 }
 
 // ═══════════════════════════════════════════════════════
