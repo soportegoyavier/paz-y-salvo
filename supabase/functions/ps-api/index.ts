@@ -1436,8 +1436,354 @@ async function accionGetLogs() {
   })) }
 }
 
+// ─── PERFIL → PAZ Y SALVO (2026-12-09) ───────────────────────────────────────
+// El programa Proyectarte Documentos (el PC con el Drive) manda el perfil sociodemográfico de SST y consulta/resuelve lo que queda pendiente. Sin sesión de usuario:
+// se autentica con x-perfil-sync-key (secreto PERFIL_SYNC_KEY), mismo patrón que x-zaiko-sync-secret. Una acción con varias operaciones (body.op):
+//   sync · estado · modo · aplicar · ignorar · deshacer
+// Modos (tabla ps_perfil_sync_config): INFORME (por defecto: solo anota) · ESCRITURA (aplica lo automático) · PAUSADO.
+// AUTOMÁTICO en ESCRITURA: personas nuevas (activas en el perfil), tipo y nivel, firmas extra por niveles adicionales, correo de aviso de cada jefe, área departamental según la materia
+//   (solo si está vacía y la materia lo dice sin ambigüedad) y desactivar a quien el perfil da por retirado cuando NO le falta ningún paz y salvo (máx. 5 por corrida).
+//   Si la persona ya tiene un trámite empezado, los cambios de tipo/nivel/firmas esperan el visto bueno (cambiarían quién firma a mitad de camino).
+// CON VISTO BUENO: nombres distintos y reactivar a alguien que la sincronización no desactivó.
+// SOLO INFORME: retirados con paz y salvo pendiente y personas que no están en el perfil.
+// NUNCA: borrar a nadie (salvo deshacer el alta que la propia sincronización hizo y que no tiene aprobaciones), tocar requiere_paz_salvo, aprobaciones, contraseñas, roles o cuentas.
+
+const PS_TIPOS = new Set(['DOCENTE', 'ADMINISTRATIVO', 'SERVICIOS'])
+const PS_NIVELES = ['PREESCOLAR', 'PRIMARIA', 'SECUNDARIA', 'BACHILLERATO']
+const PS_MAX_DESACTIVAR = 5
+
+function psSinTildes(s: unknown): string {
+  return String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().replace(/[^A-Z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim()
+}
+function psIgualesSeguro(a: string, b: string): boolean {
+  if (a.length !== b.length) return false
+  let r = 0
+  for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  return r === 0
+}
+function psTokens(s: unknown): string { return psSinTildes(s).split(' ').filter(Boolean).sort().join(' ') }
+function psNivelesDe(texto: unknown): string[] {
+  const t = psSinTildes(texto)
+  return PS_NIVELES.filter(n => t.includes(n))
+}
+// «Apellidos Nombres» (el perfil) → «NOMBRES APELLIDOS» (como Paz y Salvo guarda el nombre y como lo reordena la pantalla)
+function psNombreDesdePerfil(nombrePerfil: unknown): string {
+  const t = String(nombrePerfil ?? '').trim().replace(/\s+/g, ' ').toUpperCase().split(' ').filter(Boolean)
+  if (t.length < 2) return t.join(' ')
+  const nAp = t.length >= 3 ? 2 : 1
+  return [...t.slice(nAp), ...t.slice(0, nAp)].join(' ')
+}
+// La materia dice a qué jefe(a) de área departamental le toca firmar. Solo si apunta a UNA sola área.
+const PS_MATERIAS: [string, RegExp][] = [
+  ['MATEMATICAS', /\b(MATEMATICAS?|CALCULO|GEOMETRIA|ESTADISTICA|ALGEBRA|TRIGONOMETRIA)\b/],
+  ['INGLES', /\b(INGLES|ENGLISH|FRANCES|IDIOMAS?)\b/],
+  ['LENGUAJE', /\b(LENGUAJE|ESPANOL|CASTELLANO|LECTURA|LITERATURA|LENGUA|PLAN LECTOR|LECTOESCRITURA)\b/],
+  ['NATURALES', /\b(NATURALES|BIOLOGIA|QUIMICA|FISICA|CIENCIAS|ECOLOGIA)\b/],
+  ['SOCIALES', /\b(SOCIALES|HISTORIA|GEOGRAFIA|FILOSOFIA|ETICA|POLITICA|ECONOMIA|DEMOCRACIA|CATEDRA)\b/],
+  ['ARTES', /\b(ARTES|ARTISTICA|MUSICA|DANZA|DIBUJO|TEATRO|PLASTICA)\b/],
+  ['EDUCACION FISICA', /\b(DEPORTES?|GIMNASIA)\b/],
+  ['TECNOLOGIA', /\b(TECNOLOGIA|INFORMATICA|SISTEMAS|ROBOTICA|PROGRAMACION)\b/],
+]
+// deno-lint-ignore no-explicit-any
+function psAreaDepartamental(materia: unknown, areas: Record<string, any>[]): { area?: Record<string, any>; ambigua: boolean } {
+  let t = psSinTildes(materia)
+  if (!t) return { ambigua: false }
+  const claves = new Set<string>()
+  if (t.includes('EDUCACION FISICA')) { claves.add('EDUCACION FISICA'); t = t.replace(/EDUCACION FISICA/g, ' ') }
+  for (const [clave, re] of PS_MATERIAS) if (re.test(t)) claves.add(clave)
+  if (claves.size !== 1) return { ambigua: claves.size > 1 }
+  const clave = [...claves][0]
+  const cand = areas.filter(a => String(a.tipo) === 'DEPARTAMENTAL' && psSinTildes(a.nombre).startsWith('JEFE') && psSinTildes(a.nombre).includes(clave))
+  return cand.length === 1 ? { area: cand[0], ambigua: false } : { ambigua: cand.length > 1 }
+}
+
+type PsCambio = { cedula: string; colaborador_id?: string | null; nombre?: string; tipo: string; campo?: string; valor_ps?: string | null; valor_perfil?: string | null; datos?: Record<string, unknown> }
+
+async function psSyncAplicar(id: number, estadoFinal: string, usuario: string, corrida: number | null): Promise<{ ok: boolean; msg?: string }> {
+  const { data: c } = await supabase.from('ps_perfil_sync_cambios').select('*').eq('id', id).eq('estado', 'PENDIENTE').maybeSingle()
+  if (!c) return { ok: false, msg: 'Ese cambio ya no está pendiente' }
+  const d = (c.datos ?? {}) as Record<string, unknown>
+  let antes: Record<string, unknown> | null = null
+  try {
+    if (c.tipo === 'ALTA') {
+      const { data: ya } = await supabase.from('ps_colaboradores').select('id').eq('cedula', c.cedula).maybeSingle()
+      if (ya) return { ok: false, msg: 'Esa persona ya existe en Paz y Salvo' }
+      const { data: nueva, error } = await supabase.from('ps_colaboradores').insert({
+        nombre: String(d.nombre_ps), cedula: c.cedula, activo: true, requiere_paz_salvo: false,
+        tipo_colaborador: String(d.tipo ?? ''), nivel_educativo: String(d.nivel ?? ''), areas_requeridas: null,
+      }).select('id').single()
+      if (error) throw new Error(error.message)
+      antes = { creada: true, colaborador_id: nueva?.id }
+      c.colaborador_id = nueva?.id ?? c.colaborador_id
+    } else {
+      if (c.tipo !== 'CORREO_ADMIN') {
+        const { data: col } = await supabase.from('ps_colaboradores').select('*').eq('id', c.colaborador_id).maybeSingle()
+        if (!col) return { ok: false, msg: 'La persona ya no existe en Paz y Salvo' }
+        if (c.tipo === 'TIPO') { antes = { tipo_colaborador: col.tipo_colaborador }; await supabase.from('ps_colaboradores').update({ tipo_colaborador: c.valor_perfil }).eq('id', col.id) }
+        else if (c.tipo === 'NIVEL') { antes = { nivel_educativo: col.nivel_educativo }; await supabase.from('ps_colaboradores').update({ nivel_educativo: c.valor_perfil }).eq('id', col.id) }
+        else if (c.tipo === 'NOMBRE') { antes = { nombre: col.nombre }; await supabase.from('ps_colaboradores').update({ nombre: String(d.nombre_ps) }).eq('id', col.id) }
+        else if (c.tipo === 'MATERIA') {
+          if (col.areas_requeridas) return { ok: false, msg: 'Ya tiene un área departamental asignada' }
+          antes = { areas_requeridas: col.areas_requeridas ?? null }
+          await supabase.from('ps_colaboradores').update({ areas_requeridas: String(d.area_id) }).eq('id', col.id)
+        } else if (c.tipo === 'EXTRA') {
+          const { data: ya } = await supabase.from('ps_colaborador_areas_extra').select('area_id').eq('colaborador_id', col.id).eq('area_id', String(d.area_id)).maybeSingle()
+          if (ya) return { ok: false, msg: 'Ya tiene esa firma extra' }
+          antes = { creada: true, area_id: d.area_id }
+          const { error } = await supabase.from('ps_colaborador_areas_extra').insert({ colaborador_id: col.id, area_id: String(d.area_id) })
+          if (error) throw new Error(error.message)
+        } else if (c.tipo === 'DESACTIVADA') { antes = { activo: col.activo }; await supabase.from('ps_colaboradores').update({ activo: false }).eq('id', col.id) }
+        else if (c.tipo === 'REACTIVADA') { antes = { activo: col.activo }; await supabase.from('ps_colaboradores').update({ activo: true }).eq('id', col.id) }
+        else return { ok: false, msg: 'Tipo de cambio desconocido' }
+      } else {
+        const { data: u } = await supabase.from('ps_usuarios').select('id, email').eq('id', String(d.usuario_id)).maybeSingle()
+        if (!u) return { ok: false, msg: 'El usuario ya no existe' }
+        antes = { email: u.email }
+        await supabase.from('ps_usuarios').update({ email: String(c.valor_perfil).toLowerCase().trim() }).eq('id', u.id)
+      }
+    }
+  } catch (e) {
+    return { ok: false, msg: 'No se pudo aplicar: ' + (e instanceof Error ? e.message : String(e)) }
+  }
+  await supabase.from('ps_perfil_sync_cambios').update({
+    estado: estadoFinal, resuelto_en: new Date().toISOString(), resuelto_por: usuario.slice(0, 80), antes, aplicada_corrida: corrida, colaborador_id: c.colaborador_id,
+  }).eq('id', id)
+  return { ok: true }
+}
+
+async function psSyncDeshacer(idCorrida: number, usuario: string) {
+  const { data: lista } = await supabase.from('ps_perfil_sync_cambios').select('*').eq('estado', 'AUTO').eq('aplicada_corrida', idCorrida).order('id', { ascending: false })
+  let ok = 0, omitidos = 0
+  for (const c of lista ?? []) {
+    let hecho = false
+    const a = (c.antes ?? {}) as Record<string, unknown>
+    const d = (c.datos ?? {}) as Record<string, unknown>
+    if (c.tipo === 'ALTA' && c.colaborador_id) {
+      const { count } = await supabase.from('ps_aprobaciones').select('id', { count: 'exact', head: true }).eq('colaborador_id', c.colaborador_id)
+      if (!count) { const r = await supabase.from('ps_colaboradores').delete().eq('id', c.colaborador_id); hecho = !r.error }
+      else { await supabase.from('ps_colaboradores').update({ activo: false }).eq('id', c.colaborador_id); hecho = true }
+    } else if (c.tipo === 'TIPO') { const r = await supabase.from('ps_colaboradores').update({ tipo_colaborador: a.tipo_colaborador }).eq('id', c.colaborador_id).eq('tipo_colaborador', c.valor_perfil).select('id'); hecho = !!r.data?.length }
+    else if (c.tipo === 'NIVEL') { const r = await supabase.from('ps_colaboradores').update({ nivel_educativo: a.nivel_educativo }).eq('id', c.colaborador_id).eq('nivel_educativo', c.valor_perfil).select('id'); hecho = !!r.data?.length }
+    else if (c.tipo === 'NOMBRE') { const r = await supabase.from('ps_colaboradores').update({ nombre: a.nombre }).eq('id', c.colaborador_id).eq('nombre', String(d.nombre_ps)).select('id'); hecho = !!r.data?.length }
+    else if (c.tipo === 'MATERIA') { const r = await supabase.from('ps_colaboradores').update({ areas_requeridas: a.areas_requeridas ?? null }).eq('id', c.colaborador_id).eq('areas_requeridas', String(d.area_id)).select('id'); hecho = !!r.data?.length }
+    else if (c.tipo === 'EXTRA') { const r = await supabase.from('ps_colaborador_areas_extra').delete().eq('colaborador_id', c.colaborador_id).eq('area_id', String(d.area_id)).select('area_id'); hecho = !!r.data?.length }
+    else if (c.tipo === 'CORREO_ADMIN') { const r = await supabase.from('ps_usuarios').update({ email: a.email }).eq('id', String(d.usuario_id)).eq('email', String(c.valor_perfil).toLowerCase().trim()).select('id'); hecho = !!r.data?.length }
+    else if (c.tipo === 'DESACTIVADA') { const r = await supabase.from('ps_colaboradores').update({ activo: true }).eq('id', c.colaborador_id).eq('activo', false).select('id'); hecho = !!r.data?.length }
+    else if (c.tipo === 'REACTIVADA') { const r = await supabase.from('ps_colaboradores').update({ activo: false }).eq('id', c.colaborador_id).eq('activo', true).select('id'); hecho = !!r.data?.length }
+    if (hecho) { await supabase.from('ps_perfil_sync_cambios').update({ estado: 'REVERTIDA', resuelto_en: new Date().toISOString(), resuelto_por: usuario.slice(0, 80) }).eq('id', c.id); ok++ }
+    else omitidos++
+  }
+  return { ok: true, revertidos: ok, omitidos }
+}
+
+async function psSyncEstado() {
+  const { data: cfg } = await supabase.from('ps_perfil_sync_config').select('modo').eq('id', 1).maybeSingle()
+  const modo = String(cfg?.modo || 'INFORME')
+  const { data: corridas } = await supabase.from('ps_perfil_sync_corridas').select('id, ejecutada_en, modo, origen, recibidas, ok, mensaje, resumen').order('id', { ascending: false }).limit(10)
+  const ult = (corridas ?? [])[0]
+  const ultOk = (corridas ?? []).find(c => c.ok && c.modo !== 'PAUSADO')
+  const dias = ultOk ? (Date.now() - new Date(ultOk.ejecutada_en).getTime()) / 86400000 : null
+  const nivel = modo === 'PAUSADO' ? 'pausado' : !ult ? 'sin_datos' : (!ult.ok || dias === null || dias >= 15) ? 'rojo' : dias >= 7 ? 'amarillo' : 'ok'
+  const auto = new Set(['ALTA', 'TIPO', 'NIVEL', 'EXTRA', 'MATERIA', 'CORREO_ADMIN', 'DESACTIVADA'])
+  const { data: pend } = await supabase.from('ps_perfil_sync_cambios').select('id, tipo, campo, cedula, colaborador_id, nombre, valor_ps, valor_perfil, detectado_en, nota, estado').in('estado', ['PENDIENTE', 'INFO']).order('id').limit(500)
+  return {
+    ok: true, modo, nivel, dias_sin_sync: dias === null ? null : Math.round(dias * 10) / 10, ultima_ok_en: ultOk?.ejecutada_en ?? null,
+    ultima: ult ?? null, corridas: corridas ?? [],
+    pendientes: (pend ?? []).filter(x => x.estado === 'PENDIENTE').map(x => ({ ...x, automatico: auto.has(x.tipo) })),
+    informativos: (pend ?? []).filter(x => x.estado === 'INFO'),
+  }
+}
+
+async function psSyncCorrer(body: Body) {
+  const { data: cfg } = await supabase.from('ps_perfil_sync_config').select('modo').eq('id', 1).maybeSingle()
+  const modo = String(cfg?.modo || 'INFORME')
+  const origen = typeof body.origen === 'string' ? body.origen.slice(0, 40) : 'PC'
+  await supabase.from('ps_perfil_sync_corridas').delete().lt('ejecutada_en', new Date(Date.now() - 120 * 86400000).toISOString())
+  if (typeof body.error === 'string' && body.error.trim()) {
+    await supabase.from('ps_perfil_sync_corridas').insert({ modo, origen, recibidas: 0, ok: false, mensaje: body.error.trim().slice(0, 300) })
+    return { ok: false, modo, msg: 'Falla registrada' }
+  }
+  const personas = (Array.isArray(body.personas) ? body.personas : []).slice(0, 3000) as Record<string, unknown>[]
+  const n = personas.length
+  if (modo === 'PAUSADO') {
+    await supabase.from('ps_perfil_sync_corridas').insert({ modo, origen, recibidas: n, ok: true, mensaje: 'Pausada: no se anotó ni se aplicó nada' })
+    return { ok: true, modo, recibidas: n }
+  }
+  const { data: prev } = await supabase.from('ps_perfil_sync_corridas').select('recibidas').eq('ok', true).neq('modo', 'PAUSADO').gt('recibidas', 0).order('id', { ascending: false }).limit(1)
+  const previo = (prev ?? [])[0]?.recibidas as number | undefined
+  if (n < 30 || (previo && n < previo * 0.7)) {
+    await supabase.from('ps_perfil_sync_corridas').insert({ modo, origen, recibidas: n, ok: false, mensaje: `El perfil llegó con ${n} personas${previo ? ` (la vez anterior ${previo})` : ''}: se descartó la corrida por seguridad` })
+    return { ok: false, modo, msg: 'Perfil con muy pocas personas: corrida descartada' }
+  }
+  const { data: corridaFila } = await supabase.from('ps_perfil_sync_corridas').insert({ modo, origen, recibidas: n }).select('id').single()
+  const corrida = Number(corridaFila?.id)
+  const aplica = modo === 'ESCRITURA'
+
+  const [{ data: colabs }, { data: areasAll }, { data: usuarios }, { data: aprobs }, extraMap] = await Promise.all([
+    supabase.from('ps_colaboradores').select('*').limit(5000),
+    supabase.from('ps_areas').select('*').eq('activo', true),
+    supabase.from('ps_usuarios').select('id, username, rol, email, cedula, activo').in('rol', ['ADMIN', 'SUPERADMIN']).eq('activo', true),
+    supabase.from('ps_aprobaciones').select('colaborador_id, area_id, estado').limit(20000),
+    getExtraAreasMap(),
+  ])
+  // deno-lint-ignore no-explicit-any
+  const areas = (areasAll ?? []) as Record<string, any>[]
+  // deno-lint-ignore no-explicit-any
+  const porCedula = new Map<string, Record<string, any>>()
+  for (const c of colabs ?? []) porCedula.set(normCedula(String(c.cedula)), c)
+  const conTramite = new Set((aprobs ?? []).map(a => String(a.colaborador_id)))
+  const aprobPor = new Map<string, Set<string>>()
+  for (const a of aprobs ?? []) if (a.estado === 'APROBADO') { const k = String(a.colaborador_id); if (!aprobPor.has(k)) aprobPor.set(k, new Set()); aprobPor.get(k)!.add(String(a.area_id)) }
+  const cedulasPerfil = new Set<string>()
+  const viste: string[] = []
+  const hechosDesactivar = { n: 0 }
+
+  async function registrar(c: PsCambio, auto: boolean, info = false): Promise<string> {
+    const campo = c.campo ?? ''
+    const { data: ign } = await supabase.from('ps_perfil_sync_cambios').select('id').eq('cedula', c.cedula).eq('tipo', c.tipo).eq('campo', campo).eq('estado', 'IGNORADA').eq('valor_perfil', c.valor_perfil ?? '').limit(1)
+    if (ign?.length) return 'IGNORADO'
+    const { data: ex } = await supabase.from('ps_perfil_sync_cambios').select('id, estado').eq('cedula', c.cedula).eq('tipo', c.tipo).eq('campo', campo).in('estado', ['PENDIENTE', 'INFO']).limit(1)
+    let id: number
+    let r = 'NUEVO'
+    if (ex?.length) {
+      id = Number(ex[0].id); r = 'EXISTENTE'
+      await supabase.from('ps_perfil_sync_cambios').update({ visto_en_corrida: corrida, valor_ps: c.valor_ps ?? null, valor_perfil: c.valor_perfil ?? null, datos: c.datos ?? null, nombre: c.nombre ?? null, colaborador_id: c.colaborador_id ?? null, estado: info ? 'INFO' : 'PENDIENTE' }).eq('id', id)
+    } else {
+      const { data: ins } = await supabase.from('ps_perfil_sync_cambios').insert({
+        id_corrida: corrida, visto_en_corrida: corrida, cedula: c.cedula, colaborador_id: c.colaborador_id ?? null, nombre: c.nombre ?? null, tipo: c.tipo, campo,
+        valor_ps: c.valor_ps ?? null, valor_perfil: c.valor_perfil ?? null, datos: c.datos ?? null, estado: info ? 'INFO' : 'PENDIENTE',
+      }).select('id').single()
+      id = Number(ins?.id)
+    }
+    if (!info && auto && aplica) {
+      const ap = await psSyncAplicar(id, 'AUTO', 'SINCRONIZACION', corrida)
+      if (ap.ok) return 'APLICADO'
+      await supabase.from('ps_perfil_sync_cambios').update({ nota: String(ap.msg ?? '').slice(0, 300) }).eq('id', id)
+    }
+    return r
+  }
+
+  for (const p of personas) {
+    const ced = normCedula(String(p.cedula ?? ''))
+    if (ced.length < 5 || ced.length > 12) continue
+    cedulasPerfil.add(ced); viste.push(ced)
+    const est = psSinTildes(p.estado)
+    const retiro = String(p.retiro ?? '').trim()
+    const activaPerfil = est.startsWith('ACTIV') || est.startsWith('VIGENTE') || (est === '' && !retiro)
+    const nombrePerfil = String(p.nombre ?? '').trim()
+    const tipoPerfil = psSinTildes(p.tipo_colaborador)
+    const niveles = psNivelesDe(p.nivel)
+    const c = porCedula.get(ced)
+
+    if (!c) {
+      if (activaPerfil) await registrar({ cedula: ced, nombre: psNombreDesdePerfil(nombrePerfil), tipo: 'ALTA', valor_perfil: psNombreDesdePerfil(nombrePerfil),
+        datos: { nombre_ps: psNombreDesdePerfil(nombrePerfil), tipo: PS_TIPOS.has(tipoPerfil) ? tipoPerfil : '', nivel: niveles[0] ?? '', cargo: p.cargo ?? '', area: p.area ?? '' } }, true)
+      continue
+    }
+    const base = { cedula: ced, colaborador_id: String(c.id), nombre: String(c.nombre) }
+    const tramite = conTramite.has(String(c.id))
+
+    if (activaPerfil) {
+      if (!c.activo) {
+        const { data: previa } = await supabase.from('ps_perfil_sync_cambios').select('id').eq('cedula', ced).eq('tipo', 'DESACTIVADA').eq('estado', 'AUTO').limit(1)
+        await registrar({ ...base, tipo: 'REACTIVADA', campo: 'activo', valor_ps: 'Inactiva en Paz y Salvo', valor_perfil: 'Activa en el perfil' }, !!previa?.length)
+      }
+      if (PS_TIPOS.has(tipoPerfil) && tipoPerfil !== String(c.tipo_colaborador ?? '').toUpperCase())
+        await registrar({ ...base, tipo: 'TIPO', campo: 'tipo_colaborador', valor_ps: String(c.tipo_colaborador ?? ''), valor_perfil: tipoPerfil }, !tramite)
+      const esDocente = tipoPerfil === 'DOCENTE' || (!tipoPerfil && String(c.tipo_colaborador).toUpperCase() === 'DOCENTE')
+      if (niveles[0] && niveles[0] !== String(c.nivel_educativo ?? '').toUpperCase())
+        await registrar({ ...base, tipo: 'NIVEL', campo: 'nivel_educativo', valor_ps: String(c.nivel_educativo ?? ''), valor_perfil: niveles[0] }, !tramite)
+      if (esDocente && niveles.length > 1) {
+        const cNueva = { ...c, tipo_colaborador: tipoPerfil || c.tipo_colaborador, nivel_educativo: niveles[0] }
+        const yaFirman = new Set(getAreasRequeridas(cNueva, areas, extraMap).map(a => String(a.id)))
+        for (const nv of niveles.slice(1)) {
+          for (const a of areas.filter(x => String(x.tipo) === 'GENERAL' && String(x.aplica_nivel ?? '').toUpperCase().split(',').map((s: string) => s.trim()).includes(nv) && String(x.aplica_a ?? '').toUpperCase().includes('DOCENTE'))) {
+            if (yaFirman.has(String(a.id))) continue
+            await registrar({ ...base, tipo: 'EXTRA', campo: String(a.id), valor_ps: '', valor_perfil: String(a.nombre), datos: { area_id: a.id, nivel: nv } }, !tramite)
+          }
+        }
+      }
+      if (esDocente && String(p.materia ?? '').trim()) {
+        const r = psAreaDepartamental(p.materia, areas)
+        if (r.area && !c.areas_requeridas) await registrar({ ...base, tipo: 'MATERIA', campo: 'areas_requeridas', valor_ps: '', valor_perfil: String(r.area.nombre), datos: { area_id: r.area.id, materia: p.materia } }, !tramite)
+        else if (r.area && String(c.areas_requeridas) !== String(r.area.id)) await registrar({ ...base, tipo: 'MATERIA', campo: 'areas_requeridas', valor_ps: 'Ya tiene otra área departamental', valor_perfil: String(r.area.nombre), datos: { area_id: r.area.id, materia: p.materia } }, false, true)
+        else if (!r.area && !c.areas_requeridas) await registrar({ ...base, tipo: 'MATERIA', campo: 'sin_area', valor_ps: '', valor_perfil: String(p.materia), datos: { ambigua: r.ambigua } }, false, true)
+      }
+      if (nombrePerfil && psTokens(nombrePerfil) !== psTokens(c.nombre))
+        await registrar({ ...base, tipo: 'NOMBRE', campo: 'nombre', valor_ps: String(c.nombre), valor_perfil: nombrePerfil, datos: { nombre_ps: psNombreDesdePerfil(nombrePerfil) } }, false)
+    } else if (c.activo) {
+      // Retirada en el perfil y activa en Paz y Salvo: se desactiva solo si no le falta ningún paz y salvo (o si no se le exige).
+      let completo = !c.requiere_paz_salvo
+      let faltan = 0
+      if (!completo) {
+        const omit = new Set(await getAreaIdsDelColaborador(String(c.cedula)))
+        const req = getAreasRequeridas(c, areas, extraMap).filter(a => !omit.has(String(a.id)))
+        const hechas = aprobPor.get(String(c.id)) ?? new Set<string>()
+        faltan = req.filter(a => !hechas.has(String(a.id))).length
+        completo = hechas.size > 0 && faltan === 0
+      }
+      if (completo) {
+        const r = await registrar({ ...base, tipo: 'DESACTIVADA', campo: 'activo', valor_ps: 'Activa en Paz y Salvo', valor_perfil: 'Retirada en el perfil' + (retiro ? ` (${retiro})` : ''),
+          datos: { retiro, requiere_paz_salvo: !!c.requiere_paz_salvo } }, hechosDesactivar.n < PS_MAX_DESACTIVAR)
+        if (r === 'APLICADO') hechosDesactivar.n++
+      } else {
+        await registrar({ ...base, tipo: 'EN_TRAMITE', campo: 'retirada', valor_ps: faltan ? `Faltan ${faltan} firma(s)` : 'Sin paz y salvo empezado', valor_perfil: 'Retirada en el perfil' + (retiro ? ` (${retiro})` : ''), datos: { faltan } }, false, true)
+      }
+    }
+  }
+
+  // Correo de aviso de cada jefe(a): el institucional del perfil (solo el correo de aviso; el de acceso no se toca).
+  for (const u of usuarios ?? []) {
+    const ced = normCedula(String(u.cedula ?? ''))
+    const p = personas.find(x => normCedula(String(x.cedula ?? '')) === ced)
+    const correo = String(p?.correo ?? '').toLowerCase().trim()
+    if (!p || !correo || !isValidEmail(correo) || correo === String(u.email ?? '').toLowerCase().trim()) continue
+    await registrar({ cedula: ced, colaborador_id: porCedula.get(ced) ? String(porCedula.get(ced)!.id) : null, nombre: String(p.nombre ?? ''), tipo: 'CORREO_ADMIN', campo: 'email', valor_ps: String(u.email ?? ''), valor_perfil: correo, datos: { usuario_id: u.id, username: u.username } }, true)
+  }
+  // Activos en Paz y Salvo que el perfil no tiene (usuarios de prueba, personas que ya no están…): solo informe.
+  for (const [ced, c] of porCedula) {
+    if (c.activo && !cedulasPerfil.has(ced)) await registrar({ cedula: ced, colaborador_id: String(c.id), nombre: String(c.nombre), tipo: 'SOLO_PS', campo: 'no_esta_en_perfil', valor_ps: 'Activa en Paz y Salvo', valor_perfil: 'No está en el perfil' }, false, true)
+  }
+
+  // Lo que estaba pendiente y ya no se vio (coincide ahora) se da por resuelto.
+  if (viste.length) await supabase.from('ps_perfil_sync_cambios').update({ estado: 'RESUELTA', resuelto_en: new Date().toISOString(), nota: 'Ya coincide con el perfil' })
+    .in('estado', ['PENDIENTE', 'INFO']).neq('visto_en_corrida', corrida).in('cedula', [...viste, ...[...porCedula.keys()]])
+
+  const { data: filas } = await supabase.from('ps_perfil_sync_cambios').select('tipo, estado').or(`visto_en_corrida.eq.${corrida},aplicada_corrida.eq.${corrida}`)
+  const conteo: Record<string, number> = {}
+  for (const f of filas ?? []) conteo[`${f.tipo}:${f.estado}`] = (conteo[`${f.tipo}:${f.estado}`] ?? 0) + 1
+  const resumen = { cambios: conteo, recibidas: n, activos_ps: [...porCedula.values()].filter(c => c.activo).length }
+  await supabase.from('ps_perfil_sync_corridas').update({ resumen, mensaje: aplica ? 'Aplicó lo automático' : 'Solo informe: no se cambió a nadie' }).eq('id', corrida)
+  await log('SISTEMA', 'SYNC_PERFIL', 'SYNC_PERFIL', `modo=${modo} recibidas=${n} ${JSON.stringify(conteo)}`)
+  return { ok: true, modo, corrida, recibidas: n, resumen }
+}
+
+async function accionSyncPerfil(body: Body, claveRecibida: string) {
+  const secreto = Deno.env.get('PERFIL_SYNC_KEY') || ''
+  if (!secreto || !psIgualesSeguro(claveRecibida, secreto)) return { ok: false, error: 'No autorizado' }
+  const op = String(body.op ?? '')
+  const usuario = String(body.usuario ?? '').slice(0, 80)
+  if (op === 'estado') return await psSyncEstado()
+  if (op === 'sync') return await psSyncCorrer(body)
+  if (op === 'modo') {
+    const m = String(body.modo ?? '').toUpperCase()
+    if (!['INFORME', 'ESCRITURA', 'PAUSADO'].includes(m)) return { ok: false, error: 'Modo no válido' }
+    await supabase.from('ps_perfil_sync_config').update({ modo: m, actualizado_en: new Date().toISOString() }).eq('id', 1)
+    await log('SISTEMA', 'SYNC_PERFIL', 'SYNC_PERFIL_MODO', `${usuario}: ${m}`)
+    return { ok: true, modo: m }
+  }
+  if (op === 'aplicar') { const id = Number(body.id); if (!Number.isInteger(id) || id <= 0) return { ok: false, error: 'Falta el cambio' }; const r = await psSyncAplicar(id, 'APLICADA', usuario, null); return { ok: r.ok, ...(r.ok ? {} : { msg: r.msg }) } }
+  if (op === 'ignorar') {
+    const id = Number(body.id); if (!Number.isInteger(id) || id <= 0) return { ok: false, error: 'Falta el cambio' }
+    const { data } = await supabase.from('ps_perfil_sync_cambios').update({ estado: 'IGNORADA', resuelto_en: new Date().toISOString(), resuelto_por: usuario }).eq('id', id).in('estado', ['PENDIENTE', 'INFO']).select('id')
+    return data?.length ? { ok: true } : { ok: false, msg: 'Ese cambio ya no está pendiente' }
+  }
+  if (op === 'deshacer') { const id = Number(body.id_corrida); if (!Number.isInteger(id) || id <= 0) return { ok: false, error: 'Falta la corrida' }; return await psSyncDeshacer(id, usuario) }
+  return { ok: false, error: 'Operación no válida' }
+}
+
 // ─── ROUTER ───────────────────────────────────────────────────────────────────
-const PUBLIC_ACTIONS = new Set(['verificar_codigo', 'diagnosticar_login', 'sync_colaboradores_zaiko'])
+const PUBLIC_ACTIONS = new Set(['verificar_codigo', 'diagnosticar_login', 'sync_colaboradores_zaiko', 'sync_perfil'])
 
 // ── DT-062 S4: sincronización de colaboradores desde Zaiko (servidor a servidor) ──
 // No usa sesión de usuario — se autentica con un secreto compartido (header
@@ -1570,6 +1916,7 @@ Deno.serve(async (req) => {
       case 'verificar_codigo':  return jsonResp(await accionVerificarCodigo(body, ip))
       case 'diagnosticar_login':return jsonResp(await accionDiagnosticarLogin(body))
       case 'sync_colaboradores_zaiko': return jsonResp(await accionSyncColaboradoresZaiko(body, req.headers.get('x-zaiko-sync-secret') ?? ''))
+      case 'sync_perfil': return jsonResp(await accionSyncPerfil(body, req.headers.get('x-perfil-sync-key') ?? ''))
 
       // Cualquier sesión activa
       case 'verify_session': {
