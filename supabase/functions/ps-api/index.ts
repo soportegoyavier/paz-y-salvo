@@ -1442,7 +1442,8 @@ async function accionGetLogs() {
 //   sync · estado · modo · aplicar · ignorar · deshacer
 // Modos (tabla ps_perfil_sync_config): INFORME (por defecto: solo anota) · ESCRITURA (aplica lo automático) · PAUSADO.
 // AUTOMÁTICO en ESCRITURA: personas nuevas (activas en el perfil), tipo y nivel, firmas extra por niveles adicionales, correo de aviso de cada jefe, área departamental según la materia
-//   (solo si está vacía y la materia lo dice sin ambigüedad) y desactivar a quien el perfil da por retirado cuando NO le falta ningún paz y salvo (máx. 5 por corrida).
+//   (solo si está vacía y la materia lo dice sin ambigüedad) y desactivar a quien el perfil da por retirado cuando NO le falta ningún paz y salvo Y su certificado ya está generado
+//   (o no se le exige paz y salvo) — máx. 5 por corrida.
 //   Si la persona ya tiene un trámite empezado, los cambios de tipo/nivel/firmas esperan el visto bueno (cambiarían quién firma a mitad de camino).
 // CON VISTO BUENO: nombres distintos y reactivar a alguien que la sincronización no desactivó.
 // SOLO INFORME: retirados con paz y salvo pendiente y personas que no están en el perfil.
@@ -1626,6 +1627,9 @@ async function psSyncCorrer(body: Body) {
     supabase.from('ps_aprobaciones').select('colaborador_id, area_id, estado').limit(20000),
     getExtraAreasMap(),
   ])
+  // Quien ya tiene su certificado generado (cualquier código, vigente o reemplazado): sin él, desactivar dejaría a la persona sin poder descargarlo ella misma.
+  const { data: codigosTodos } = await supabase.from('ps_codigos_verificacion').select('colaborador_id').limit(20000)
+  const conCertificado = new Set((codigosTodos ?? []).map(x => String(x.colaborador_id)))
   // deno-lint-ignore no-explicit-any
   const areas = (areasAll ?? []) as Record<string, any>[]
   // deno-lint-ignore no-explicit-any
@@ -1722,12 +1726,14 @@ async function psSyncCorrer(body: Body) {
         faltan = req.filter(a => !hechas.has(String(a.id))).length
         completo = hechas.size > 0 && faltan === 0
       }
+      const sinCertificado = completo && !!c.requiere_paz_salvo && !conCertificado.has(String(c.id))
+      if (sinCertificado) completo = false
       if (completo) {
         const r = await registrar({ ...base, tipo: 'DESACTIVADA', campo: 'activo', valor_ps: 'Activa en Paz y Salvo', valor_perfil: 'Retirada en el perfil' + (retiro ? ` (${retiro})` : ''),
           datos: { retiro, requiere_paz_salvo: !!c.requiere_paz_salvo } }, hechosDesactivar.n < PS_MAX_DESACTIVAR)
         if (r === 'APLICADO') hechosDesactivar.n++
       } else {
-        await registrar({ ...base, tipo: 'EN_TRAMITE', campo: 'retirada', valor_ps: faltan ? `Faltan ${faltan} firma(s)` : 'Sin paz y salvo empezado', valor_perfil: 'Retirada en el perfil' + (retiro ? ` (${retiro})` : ''), datos: { faltan } }, false, true)
+        await registrar({ ...base, tipo: 'EN_TRAMITE', campo: 'retirada', valor_ps: sinCertificado ? 'Paz y salvo completo: falta generar el certificado' : faltan ? `Faltan ${faltan} firma(s)` : 'Sin paz y salvo empezado', valor_perfil: 'Retirada en el perfil' + (retiro ? ` (${retiro})` : ''), datos: { faltan } }, false, true)
       }
     }
   }
